@@ -3,8 +3,9 @@ const http = require('http');
 const PORT = process.env.PORT || 8080;
 const SECRET_TOKEN = process.env.SECRET_TOKEN || 'change-me-to-a-long-random-string';
 
-// 在线表：userId -> { userId, name, lastPing }
 const online = new Map();
+const messages = []; // { id, userId, name, text, ts }
+let msgId = 1;
 
 function parseQuery(url) {
     const query = {};
@@ -19,18 +20,25 @@ function parseQuery(url) {
     return query;
 }
 
-// 定时清理超时玩家（15秒无心跳视为离线）
+function readBody(req) {
+    return new Promise((resolve) => {
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => resolve(body));
+    });
+}
+
 setInterval(() => {
     const now = Date.now();
     for (const [uid, info] of online.entries()) {
         if (now - info.lastPing > 15000) {
             online.delete(uid);
-            console.log(`[自动清理] ${info.name} (${uid}) 超时下线`);
         }
     }
+    while (messages.length > 200) messages.shift();
 }, 5000);
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
@@ -42,36 +50,58 @@ const server = http.createServer((req, res) => {
 
     const query = parseQuery(req.url);
 
-    // 1. 健康检查
     if (req.url.startsWith('/health')) {
         res.writeHead(200, { 'Content-Type': 'text/plain' });
         return res.end('OK');
     }
 
-    // 2. 上报在线 (客户端每5秒请求一次这个接口)
     if (req.url.startsWith('/poll')) {
-        const { userId, name, token } = query;
-
+        const { userId, name, token, since } = query;
         if (token !== SECRET_TOKEN) {
             res.writeHead(401);
             return res.end('Invalid token');
         }
-
         if (userId) {
             online.set(userId, { userId: userId, name: name || 'Unknown', lastPing: Date.now() });
         }
-
+        const sinceNum = Number(since) || 0;
+        const newMsgs = messages.filter(m => m.id > sinceNum);
         const list = Array.from(online.values()).map(o => ({ userId: o.userId, name: o.name }));
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ code: 200, data: list }));
+        return res.end(JSON.stringify({ code: 200, data: list, messages: newMsgs }));
     }
 
-    // 3. 主动离开
+    if (req.url.startsWith('/send') && req.method === 'POST') {
+        const body = await readBody(req);
+        let payload = {};
+        try { payload = JSON.parse(body); } catch (e) {}
+
+        if (payload.token !== SECRET_TOKEN) {
+            res.writeHead(401);
+            return res.end('Invalid token');
+        }
+
+        const text = String(payload.text || '').slice(0, 300);
+        if (!text || !payload.userId) {
+            res.writeHead(400);
+            return res.end('Bad request');
+        }
+
+        const msg = {
+            id: msgId++,
+            userId: String(payload.userId),
+            name: String(payload.name || 'Unknown'),
+            text: text,
+            ts: Date.now(),
+        };
+        messages.push(msg);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ code: 200, message: msg }));
+    }
+
     if (req.url.startsWith('/leave')) {
         const { userId } = query;
-        if (userId && online.has(userId)) {
-            online.delete(userId);
-        }
+        if (userId && online.has(userId)) online.delete(userId);
         res.writeHead(200);
         return res.end('OK');
     }
@@ -81,5 +111,5 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, () => {
-    console.log(`HTTP 轮询服务器运行在端口 ${PORT}`);
+    console.log(`Relay rodando na porta ${PORT}`);
 });
